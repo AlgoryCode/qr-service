@@ -110,6 +110,19 @@ public class PrintOrderEnqueueService {
         );
     }
 
+    /**
+     * The "Tel:" line of an Uber Eats ticket. On Uber Eats stores the customer is reached through a dynamic
+     * number plus an IVR code, so both go on the line the print agent already prints.
+     */
+    String uberEatsPhoneLine(UberEatsOrder order, JsonNode raw) {
+        String phone = firstNonBlank(raw == null ? null : uberEatsPayloadMapper.callCenterPhone(raw), order.getCustomerPhone());
+        String pinCode = raw == null ? null : uberEatsPayloadMapper.customerPinCode(raw);
+        if (pinCode == null || pinCode.isBlank()) {
+            return phone;
+        }
+        return phone == null || phone.isBlank() ? "Kod: " + pinCode : phone + " - Kod: " + pinCode;
+    }
+
     public void enqueueUberEatsOrder(
             Long merchantId,
             Long branchId,
@@ -127,8 +140,8 @@ public class PrintOrderEnqueueService {
             payload.put("branchId", branchId);
         }
         putText(payload, "deliveryAddress", order.getDeliveryAddress());
-        putText(payload, "customerPhone", order.getCustomerPhone());
         JsonNode raw = readRaw(order.getRawPayload());
+        putText(payload, "customerPhone", uberEatsPhoneLine(order, raw));
         String orderNo = raw == null ? null : uberEatsPayloadMapper.orderNumber(raw);
         putText(payload, "orderNo", firstNonBlank(orderNo, order.getExternalOrderId()));
         if (raw != null) {

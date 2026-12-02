@@ -97,6 +97,8 @@ public class UberEatsClient {
     ) {
         String path = expand(properties.getPaths().getOrders(), credentials, null);
         UriComponentsBuilder builder = UriComponentsBuilder.fromPath(path)
+                .queryParam("packageModificationStartDate", start.toEpochMilli())
+                .queryParam("packageModificationEndDate", end.toEpochMilli())
                 .queryParam("startDate", start.toEpochMilli())
                 .queryParam("endDate", end.toEpochMilli())
                 .queryParam("page", Math.max(0, page))
@@ -146,31 +148,120 @@ public class UberEatsClient {
         return emptyPage ? 0 : 1;
     }
 
-    public void acceptOrder(UberEatsDtos.Credentials credentials, String orderId) {
+    /** PUT packages/picked: the restaurant accepts the package and says how long it will take. */
+    public void acceptOrder(UberEatsDtos.Credentials credentials, String packageId, int preparationMinutes) {
         Map<String, Object> body = new LinkedHashMap<>();
-        body.put("packageId", orderId);
-        body.put("preparationTime", properties.getDefaultPreparationMinutes());
+        body.put("packageId", packageId);
+        body.put("preparationTime", preparationMinutes);
         exchange(HttpMethod.PUT, expand(properties.getPaths().getOrderAccept(), credentials, null), credentials, body);
     }
 
-    public void rejectOrder(UberEatsDtos.Credentials credentials, String orderId) {
+    /**
+     * PUT packages/unsupplied: restaurant-side cancel. Every packageItemId cancels the whole package; a subset
+     * cancels only those items.
+     */
+    public void unsupplyOrder(
+            UberEatsDtos.Credentials credentials,
+            String packageId,
+            List<String> packageItemIds,
+            int reasonId
+    ) {
         Map<String, Object> body = new LinkedHashMap<>();
-        body.put("packageId", orderId);
-        body.put("reasonId", properties.getDefaultCancelReasonId());
-        exchange(HttpMethod.PUT, expand(properties.getPaths().getOrderReject(), credentials, null), credentials, body);
-    }
-
-    public void cancelOrder(UberEatsDtos.Credentials credentials, String orderId) {
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("packageId", orderId);
-        body.put("reasonId", properties.getDefaultCancelReasonId());
+        body.put("packageId", packageId);
+        body.put("itemIdList", packageItemIds);
+        body.put("reasonId", reasonId);
         exchange(HttpMethod.PUT, expand(properties.getPaths().getOrderCancel(), credentials, null), credentials, body);
     }
 
-    public void markReady(UberEatsDtos.Credentials credentials, String orderId) {
+    /** PUT packages/invoiced: preparation finished. Uber may already have done this on its own; repeating is fine. */
+    public void markReady(UberEatsDtos.Credentials credentials, String packageId) {
         Map<String, Object> body = new LinkedHashMap<>();
-        body.put("packageId", orderId);
+        body.put("packageId", packageId);
         exchange(HttpMethod.PUT, expand(properties.getPaths().getOrderReady(), credentials, null), credentials, body);
+    }
+
+    /** Restaurant's own courier left with the package (Model 1 only). */
+    public void markShipped(UberEatsDtos.Credentials credentials, String packageId) {
+        exchange(HttpMethod.PUT, expand(properties.getPaths().getOrderShipped(), credentials, packageId), credentials, Map.of());
+    }
+
+    /** Restaurant's own courier delivered the package (Model 1 only). */
+    public void markDelivered(UberEatsDtos.Credentials credentials, String packageId) {
+        exchange(HttpMethod.PUT, expand(properties.getPaths().getOrderDelivered(), credentials, packageId), credentials, Map.of());
+    }
+
+    /** OPEN or CLOSED for the connected store. */
+    public void updateStoreStatus(UberEatsDtos.Credentials credentials, String status) {
+        requireRestaurant(credentials);
+        exchange(HttpMethod.PUT, expand(properties.getPaths().getStoreStatus(), credentials, null), credentials,
+                Map.of("status", status));
+    }
+
+    public void updateWorkingHours(UberEatsDtos.Credentials credentials, List<UberEatsDtos.WorkingHour> hours) {
+        requireRestaurant(credentials);
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (UberEatsDtos.WorkingHour hour : hours) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("dayOfWeek", hour.getDayOfWeek());
+            row.put("openingTime", hour.getOpeningTime());
+            row.put("closingTime", hour.getClosingTime());
+            rows.add(row);
+        }
+        exchange(HttpMethod.PUT, expand(properties.getPaths().getStoreWorkingHours(), credentials, null), credentials,
+                Map.of("workingHours", rows));
+    }
+
+    /** Own-courier stores only; min 15-85, max 20-90, both multiples of 5. */
+    public void updateDeliveryTime(UberEatsDtos.Credentials credentials, int min, int max) {
+        requireRestaurant(credentials);
+        exchange(HttpMethod.PUT, expand(properties.getPaths().getStoreDeliveryTime(), credentials, null), credentials,
+                Map.of("min", min, "max", max));
+    }
+
+    /** ACTIVE or PASSIVE: puts a product on or off sale. */
+    public void updateProductStatus(UberEatsDtos.Credentials credentials, String productId, String status) {
+        requireRestaurant(credentials);
+        String path = expand(properties.getPaths().getProductStatus(), credentials, null)
+                .replace("{productId}", productId);
+        exchange(HttpMethod.PUT, path, credentials, Map.of("status", status));
+    }
+
+    /** ACTIVE or PASSIVE: puts a whole menu section (category) on or off sale. */
+    public void updateSectionStatus(UberEatsDtos.Credentials credentials, String sectionId, String status) {
+        requireRestaurant(credentials);
+        String path = expand(properties.getPaths().getSectionStatus(), credentials, null)
+                .replace("{sectionId}", sectionId);
+        exchange(HttpMethod.PUT, path, credentials, Map.of("status", status));
+    }
+
+    /** Queues price changes for the connected store and returns the batchRequestId to poll. */
+    public String updatePrices(UberEatsDtos.Credentials credentials, List<UberEatsDtos.PriceChange> changes) {
+        requireRestaurant(credentials);
+        List<Map<String, Object>> items = new ArrayList<>();
+        for (UberEatsDtos.PriceChange change : changes) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("restaurantId", parseLongOrText(credentials.getRestaurantId()));
+            item.put("productId", parseLongOrText(change.getProductId()));
+            item.put("sellingPrice", change.getPrice());
+            items.add(item);
+        }
+        JsonNode response = exchange(HttpMethod.POST, expand(properties.getPaths().getProductPrice(), credentials, null),
+                credentials, Map.of("items", items));
+        return response == null || response.isNull() ? null : response.path("batchRequestId").asText(null);
+    }
+
+    public JsonNode getBatchRequest(UberEatsDtos.Credentials credentials, String batchRequestId) {
+        String path = expand(properties.getPaths().getBatchRequest(), credentials, null)
+                .replace("{batchRequestId}", batchRequestId);
+        return exchange(HttpMethod.GET, path, credentials, null);
+    }
+
+    private Object parseLongOrText(String value) {
+        try {
+            return Long.parseLong(value.trim());
+        } catch (RuntimeException exception) {
+            return value;
+        }
     }
 
     private JsonNode exchange(HttpMethod method, String path, UberEatsDtos.Credentials credentials, Object body) {
@@ -215,15 +306,38 @@ public class UberEatsClient {
     private void applyAuth(HttpHeaders headers, UberEatsDtos.Credentials credentials) {
         headers.set(HttpHeaders.AUTHORIZATION, authorization(credentials));
         headers.set(HttpHeaders.USER_AGENT, userAgent(credentials));
+        // Required on order endpoints: who integrates, and who pressed the button.
+        headers.set("x-agentname", properties.getUserAgentName());
+        String executor = credentials.getExecutorEmail();
+        headers.set("x-executor-user", executor == null || executor.isBlank() ? properties.getSystemExecutor() : executor);
     }
+
+    static final String NOT_AVAILABLE_MESSAGE = "Bu işlem Uber Eats'e geçen restoranlarda artık desteklenmiyor";
 
     private UberEatsClientException wrap(RestClientResponseException exception) {
         int status = exception.getStatusCode().value();
+        if (isRetiredEndpoint(status, exception.getResponseBodyAsString())) {
+            log.info("Uber Eats endpoint not available for this store (HTTP {})", status);
+            return new UberEatsClientException(NOT_AVAILABLE_MESSAGE, exception, status);
+        }
         if (status == 401 || status == 403) {
             return new UberEatsClientException("Uber Eats kimlik bilgileri reddedildi", exception, status);
         }
         log.warn("Uber Eats HTTP {} {}", status, exception.getResponseBodyAsString());
         return new UberEatsClientException("Uber Eats isteği başarısız oldu (HTTP " + status + ")", exception, status);
+    }
+
+    /**
+     * Endpoints retired for stores that moved to Uber Eats answer 404 with a plain-text "404 page not found"
+     * body (not JSON), and review endpoints answer 403 "endpoint.not-available.error". Neither is a credential
+     * problem.
+     */
+    static boolean isRetiredEndpoint(int status, String body) {
+        String text = body == null ? "" : body.trim().toLowerCase(java.util.Locale.ROOT);
+        if (status == 404) {
+            return text.startsWith("404 page not found");
+        }
+        return status == 403 && text.contains("endpoint.not-available");
     }
 
     private boolean retryable(int status) {

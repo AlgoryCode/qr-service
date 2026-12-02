@@ -30,6 +30,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.List;
+import java.util.Set;
 import com.ael.algoryqrservice.qrservice.integration.service.ubereats.UberEatsConnectionService;
 
 @Service
@@ -85,24 +86,90 @@ public class UberEatsOrderService {
         return toResponse(requireOwnedOrder(orderId));
     }
 
+    /** Restaurant-side cancel reasons Uber Eats accepts on unsupplied. */
+    static final Set<Integer> RESTAURANT_CANCEL_REASONS = Set.of(621, 622, 623, 624, 626, 627);
+    /** "Kurye yok" and "Alan dışı" are only for stores that deliver with their own courier. */
+    static final Set<Integer> OWN_COURIER_ONLY_REASONS = Set.of(624, 626);
+
     @Transactional
-    public UberEatsDtos.OrderResponse accept(Long orderId) {
-        return applyAction(orderId, uberEatsClient::acceptOrder, "Accepted");
+    public UberEatsDtos.OrderResponse accept(Long orderId, Integer preparationMinutes) {
+        int minutes = preparationMinutes != null ? preparationMinutes : properties.getDefaultPreparationMinutes();
+        return applyAction(orderId, (credentials, packageId) -> uberEatsClient.acceptOrder(credentials, packageId, minutes),
+                "Accepted");
     }
 
     @Transactional
-    public UberEatsDtos.OrderResponse reject(Long orderId) {
-        return applyAction(orderId, uberEatsClient::rejectOrder, "Rejected");
+    public UberEatsDtos.OrderResponse reject(Long orderId, UberEatsDtos.CancelOrderRequest request) {
+        return unsupply(orderId, request, "Rejected");
     }
 
     @Transactional
-    public UberEatsDtos.OrderResponse cancel(Long orderId) {
-        return applyAction(orderId, uberEatsClient::cancelOrder, "Cancelled");
+    public UberEatsDtos.OrderResponse cancel(Long orderId, UberEatsDtos.CancelOrderRequest request) {
+        return unsupply(orderId, request, "Cancelled");
     }
 
     @Transactional
     public UberEatsDtos.OrderResponse markReady(Long orderId) {
         return applyAction(orderId, uberEatsClient::markReady, "Prepared");
+    }
+
+    /** Own-courier orders only: the courier left the restaurant. */
+    @Transactional
+    public UberEatsDtos.OrderResponse markShipped(Long orderId) {
+        requireOwnCourier(orderId);
+        return applyAction(orderId, uberEatsClient::markShipped, "Shipped");
+    }
+
+    /** Own-courier orders only: the courier handed the order over. */
+    @Transactional
+    public UberEatsDtos.OrderResponse markDelivered(Long orderId) {
+        requireOwnCourier(orderId);
+        return applyAction(orderId, uberEatsClient::markDelivered, "Delivered");
+    }
+
+    private void requireOwnCourier(Long orderId) {
+        UberEatsOrder order = orderRepository.findById(orderId)
+                .orElseThrow(() -> new NotFoundException("Uber Eats siparişi bulunamadı"));
+        if (!isOwnCourier(readRawPayload(order.getRawPayload()))) {
+            throw new BadRequestException("Bu siparişi Uber Eats kuryesi taşıyor; yola çıkma ve teslim adımlarını kurye ilerletir");
+        }
+    }
+
+    private boolean isOwnCourier(JsonNode rawPayload) {
+        return rawPayload != null && "STORE".equals(payloadMapper.deliveryModel(rawPayload));
+    }
+
+    private UberEatsDtos.OrderResponse unsupply(Long orderId, UberEatsDtos.CancelOrderRequest request, String fullStatus) {
+        if (request == null || request.getReasonId() == null || !RESTAURANT_CANCEL_REASONS.contains(request.getReasonId())) {
+            throw new BadRequestException("Geçerli bir iptal nedeni seçin");
+        }
+        UberEatsOrder order = orderRepository.findById(orderId)
+                .orElseThrow(() -> new NotFoundException("Uber Eats siparişi bulunamadı"));
+        JsonNode rawPayload = readRawPayload(order.getRawPayload());
+        if (OWN_COURIER_ONLY_REASONS.contains(request.getReasonId()) && !isOwnCourier(rawPayload)) {
+            throw new BadRequestException("Bu iptal nedeni yalnızca kendi kuryesiyle teslim eden restoranlarda kullanılabilir");
+        }
+        List<String> allItemIds = rawPayload == null ? List.of() : payloadMapper.toOrderItems(rawPayload).stream()
+                .flatMap(item -> item.getPackageItemIds().stream())
+                .toList();
+        List<String> requested = request.getPackageItemIds() == null ? List.of() : request.getPackageItemIds().stream()
+                .filter(this::hasText)
+                .distinct()
+                .toList();
+        if (allItemIds.isEmpty()) {
+            throw new BadRequestException("Siparişin ürün bilgisi bulunamadı; siparişleri yenileyip tekrar deneyin");
+        }
+        if (!allItemIds.containsAll(requested)) {
+            throw new BadRequestException("Seçilen ürünler bu siparişte yok");
+        }
+        List<String> itemIds = requested.isEmpty() ? allItemIds : requested;
+        boolean whole = itemIds.size() == allItemIds.size();
+        int reasonId = request.getReasonId();
+        return applyAction(
+                orderId,
+                (credentials, packageId) -> uberEatsClient.unsupplyOrder(credentials, packageId, itemIds, reasonId),
+                whole ? fullStatus : order.getPackageStatus()
+        );
     }
 
     @Transactional
@@ -276,10 +343,12 @@ public class UberEatsOrderService {
     private UberEatsDtos.OrderResponse toResponse(UberEatsOrder order) {
         JsonNode rawPayload = readRawPayload(order.getRawPayload());
         List<UberEatsDtos.OrderItemResponse> items = readItems(order.getItemsJson());
-        if (items.isEmpty() && rawPayload != null) {
-            items = payloadMapper.toOrderItems(rawPayload);
-        } else if (rawPayload != null && items.stream().allMatch(this::itemMissingDetail)) {
-            items = payloadMapper.toOrderItems(rawPayload);
+        if (rawPayload != null) {
+            // The raw payload carries packageItemIds (needed to cancel), which older stored item rows lack.
+            List<UberEatsDtos.OrderItemResponse> fresh = payloadMapper.toOrderItems(rawPayload);
+            if (!fresh.isEmpty() || items.isEmpty() || items.stream().allMatch(this::itemMissingDetail)) {
+                items = fresh;
+            }
         }
 
         String orderNumber = rawPayload != null ? payloadMapper.orderNumber(rawPayload) : null;
@@ -291,12 +360,17 @@ public class UberEatsOrderService {
                 .externalOrderId(order.getExternalOrderId())
                 .orderNumber(orderNumber)
                 .deliveryType(deliveryType)
+                .deliveryModel(rawPayload != null ? payloadMapper.deliveryModel(rawPayload) : null)
+                .storePickup(rawPayload != null ? payloadMapper.storePickup(rawPayload) : null)
                 .paymentMethod(paymentMethod)
                 .packageStatus(order.getPackageStatus())
                 .totalAmount(order.getTotalAmount())
                 .currency(order.getCurrency())
                 .customerName(order.getCustomerName())
                 .customerPhone(order.getCustomerPhone())
+                .callCenterPhone(rawPayload != null ? payloadMapper.callCenterPhone(rawPayload) : null)
+                .customerPinCode(rawPayload != null ? payloadMapper.customerPinCode(rawPayload) : null)
+                .uberPackageId(rawPayload != null ? payloadMapper.uberPackageId(rawPayload) : null)
                 .deliveryAddress(order.getDeliveryAddress())
                 .note(order.getNote())
                 .packageCreatedAt(order.getPackageCreatedAt())

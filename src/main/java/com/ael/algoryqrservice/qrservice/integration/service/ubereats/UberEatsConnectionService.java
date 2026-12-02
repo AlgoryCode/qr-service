@@ -205,7 +205,17 @@ public class UberEatsConnectionService {
                 .apiKey(encryptor.decrypt(connection.getApiKeyEncrypted()))
                 .apiSecret(encryptor.decrypt(connection.getApiSecretEncrypted()))
                 .restaurantId(connection.getRestaurantId())
+                .executorEmail(currentUserEmail())
                 .build();
+    }
+
+    /** Signed-in user's email for x-executor-user; null on scheduled or webhook calls. */
+    private String currentUserEmail() {
+        try {
+            return securityUtils.findCurrentUser().map(user -> user.getEmail()).orElse(null);
+        } catch (RuntimeException exception) {
+            return null;
+        }
     }
 
     public UberEatsDtos.ConnectionResponse toResponse(UberEatsConnection connection) {

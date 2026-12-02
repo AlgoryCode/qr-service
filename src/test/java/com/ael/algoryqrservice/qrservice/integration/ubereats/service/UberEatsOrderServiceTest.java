@@ -104,6 +104,86 @@ class UberEatsOrderServiceTest {
         verify(orderRepository, never()).save(any());
     }
 
+    private static final String STORE_PACKAGE = """
+            { "id": "pkg-1", "deliveryType": "%s", "packageStatus": "Picking",
+              "lines": [
+                { "productId": 1, "name": "Adana", "items": [ { "packageItemId": "i-1" }, { "packageItemId": "i-2" } ] },
+                { "productId": 2, "name": "Ayran", "items": [ { "packageItemId": "i-3" } ] }
+              ] }
+            """;
+
+    private UberEatsOrder orderWithPayload(String deliveryType) {
+        UberEatsOrder order = UberEatsOrder.builder()
+                .id(5L)
+                .connectionId(7L)
+                .externalOrderId("pkg-1")
+                .packageStatus("Picking")
+                .rawPayload(STORE_PACKAGE.formatted(deliveryType))
+                .build();
+        when(orderRepository.findById(5L)).thenReturn(Optional.of(order));
+        org.mockito.Mockito.lenient().when(connectionService.requireConnectedById(7L)).thenReturn(connection(7L, "r-1"));
+        return order;
+    }
+
+    @Test
+    void cancel_withoutItems_cancelsEveryItemWithTheReason() {
+        orderWithPayload("GO");
+
+        var response = orderService.cancel(5L, new com.ael.algoryqrservice.qrservice.integration.ubereats.model.dto.UberEatsDtos.CancelOrderRequest(621, null));
+
+        verify(UberEatsClient).unsupplyOrder(any(), org.mockito.ArgumentMatchers.eq("pkg-1"),
+                org.mockito.ArgumentMatchers.eq(List.of("i-1", "i-2", "i-3")), org.mockito.ArgumentMatchers.eq(621));
+        assertThat(response.getPackageStatus()).isEqualTo("Cancelled");
+    }
+
+    @Test
+    void cancel_withSomeItems_keepsTheOrderOpen() {
+        orderWithPayload("GO");
+
+        var response = orderService.cancel(5L, new com.ael.algoryqrservice.qrservice.integration.ubereats.model.dto.UberEatsDtos.CancelOrderRequest(623, List.of("i-3")));
+
+        verify(UberEatsClient).unsupplyOrder(any(), org.mockito.ArgumentMatchers.eq("pkg-1"),
+                org.mockito.ArgumentMatchers.eq(List.of("i-3")), org.mockito.ArgumentMatchers.eq(623));
+        assertThat(response.getPackageStatus()).isEqualTo("Picking");
+    }
+
+    @Test
+    void cancel_withOwnCourierReasonOnUberCourierOrder_isRejected() {
+        orderWithPayload("GO");
+
+        assertThatThrownBy(() -> orderService.cancel(5L,
+                new com.ael.algoryqrservice.qrservice.integration.ubereats.model.dto.UberEatsDtos.CancelOrderRequest(624, null)))
+                .isInstanceOf(com.ael.algoryqrservice.qrservice.exception.BadRequestException.class);
+        verify(UberEatsClient, never()).unsupplyOrder(any(), anyString(), any(), org.mockito.ArgumentMatchers.anyInt());
+    }
+
+    @Test
+    void cancel_withTgoSideReason_isRejected() {
+        assertThatThrownBy(() -> orderService.cancel(5L,
+                new com.ael.algoryqrservice.qrservice.integration.ubereats.model.dto.UberEatsDtos.CancelOrderRequest(661, null)))
+                .isInstanceOf(com.ael.algoryqrservice.qrservice.exception.BadRequestException.class);
+    }
+
+    @Test
+    void markShipped_onUberCourierOrder_isRejected() {
+        orderWithPayload("GO");
+
+        assertThatThrownBy(() -> orderService.markShipped(5L))
+                .isInstanceOf(com.ael.algoryqrservice.qrservice.exception.BadRequestException.class);
+        verify(UberEatsClient, never()).markShipped(any(), anyString());
+    }
+
+    @Test
+    void markDelivered_onOwnCourierOrder_callsUberEats() {
+        orderWithPayload("STORE");
+
+        var response = orderService.markDelivered(5L);
+
+        verify(UberEatsClient).markDelivered(any(), org.mockito.ArgumentMatchers.eq("pkg-1"));
+        assertThat(response.getPackageStatus()).isEqualTo("Delivered");
+        assertThat(response.getDeliveryModel()).isEqualTo("STORE");
+    }
+
     private UberEatsConnection connection(Long id, String restaurantId) {
         UberEatsConnection connection = new UberEatsConnection();
         connection.setId(id);
