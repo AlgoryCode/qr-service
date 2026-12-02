@@ -119,8 +119,10 @@ public class UberEatsPayloadMapper {
         if (categories != null && categories.isArray()) {
             for (JsonNode category : categories) {
                 String categoryName = firstText(category, "name", "categoryName", "title");
+                String sectionId = firstText(category, "id", "sectionId");
                 for (JsonNode product : listNodes(category, "products", "items", "meals")) {
                     addProduct(products, enrichFromCatalog(product, catalog), categoryName);
+                    tagSection(products, productId(product), sectionId);
                 }
             }
         }
@@ -151,6 +153,96 @@ public class UberEatsPayloadMapper {
             }
         }
         return products;
+    }
+
+    private void tagSection(List<UberEatsDtos.ProductResponse> products, String productId, String sectionId) {
+        if (productId == null || sectionId == null) {
+            return;
+        }
+        for (UberEatsDtos.ProductResponse product : products) {
+            if (productId.equals(product.getId()) && product.getSectionId() == null) {
+                product.setSectionId(sectionId);
+            }
+        }
+    }
+
+    /** Menu sections (categories) as Uber Eats returns them under "sections". */
+    public List<UberEatsDtos.SectionResponse> toSections(JsonNode root) {
+        List<UberEatsDtos.SectionResponse> sections = new ArrayList<>();
+        JsonNode nodes = firstNode(root, "sections", "categories", "menuCategories");
+        if (nodes == null || !nodes.isArray()) {
+            return sections;
+        }
+        for (JsonNode section : nodes) {
+            String id = firstText(section, "id", "sectionId");
+            if (id == null) {
+                continue;
+            }
+            JsonNode position = section.get("position");
+            sections.add(UberEatsDtos.SectionResponse.builder()
+                    .id(id)
+                    .name(firstText(section, "name", "categoryName", "title"))
+                    .position(position != null && position.canConvertToInt() ? position.asInt() : null)
+                    .active(!"PASSIVE".equalsIgnoreCase(firstText(section, "status")))
+                    .productCount(listNodes(section, "products", "items", "meals").size())
+                    .build());
+        }
+        return sections;
+    }
+
+    /** A store from GET .../stores ("restaurants" array). */
+    public List<UberEatsDtos.StoreResponse> toStores(JsonNode root) {
+        List<UberEatsDtos.StoreResponse> stores = new ArrayList<>();
+        for (JsonNode node : listNodes(root, "restaurants", "stores", "content")) {
+            String id = firstText(node, "id", "restaurantId", "storeId");
+            if (id == null) {
+                continue;
+            }
+            List<UberEatsDtos.WorkingHour> hours = new ArrayList<>();
+            for (JsonNode hour : listNodes(node, "workingHours")) {
+                hours.add(UberEatsDtos.WorkingHour.builder()
+                        .dayOfWeek(firstText(hour, "dayOfWeek"))
+                        .openingTime(firstText(hour, "openingTime"))
+                        .closingTime(firstText(hour, "closingTime"))
+                        .build());
+            }
+            JsonNode prep = node.get("averageOrderPreparationTimeInMin");
+            stores.add(UberEatsDtos.StoreResponse.builder()
+                    .id(id)
+                    .name(firstText(node, "name", "restaurantName", "storeName"))
+                    .address(firstText(node, "address"))
+                    .workingStatus(firstText(node, "workingStatus", "status"))
+                    .deliveryType(firstText(node, "deliveryType"))
+                    .averagePreparationMinutes(prep != null && prep.canConvertToInt() ? prep.asInt() : null)
+                    .phoneNumber(firstText(node, "phoneNumber", "phone"))
+                    .workingHours(hours)
+                    .build());
+        }
+        return stores;
+    }
+
+    /** STORE (own courier, Model 1) or GO (Uber Eats courier, Model 2). */
+    public String deliveryModel(JsonNode node) {
+        String value = firstText(node, "deliveryType", "deliveryModel");
+        return value == null ? null : value.trim().toUpperCase(java.util.Locale.ROOT);
+    }
+
+    public Boolean storePickup(JsonNode node) {
+        return firstBoolean(node, "storePickupSelected");
+    }
+
+    private List<String> activePackageItemIds(JsonNode line) {
+        List<String> ids = new ArrayList<>();
+        for (JsonNode item : listNodes(line, "items")) {
+            if (item.path("isCancelled").asBoolean(false)) {
+                continue;
+            }
+            String id = firstText(item, "packageItemId");
+            if (id != null) {
+                ids.add(id);
+            }
+        }
+        return ids;
     }
 
     private Map<String, JsonNode> indexCatalogProducts(JsonNode root) {
@@ -311,6 +403,24 @@ public class UberEatsPayloadMapper {
         );
     }
 
+    /**
+     * IVR code the restaurant dials after [callCenterPhone] to reach the customer (Uber Eats transition):
+     * 8 digits on Uber orders, the 11-digit orderNumber on TGO orders.
+     */
+    public String customerPinCode(JsonNode node) {
+        return firstText(node, "address.pinCode", "pinCode", "deliveryAddress.pinCode", "shippingAddress.pinCode");
+    }
+
+    /** Number to dial for the customer; dynamic per order once a store moves to Uber Eats. */
+    public String callCenterPhone(JsonNode node) {
+        return firstText(node, "callCenterPhone");
+    }
+
+    /** Uber's own order id (UUID); only present on Uber orders. */
+    public String uberPackageId(JsonNode node) {
+        return firstText(node, "uberPackageId");
+    }
+
     public String deliveryAddress(JsonNode node) {
         String text = firstText(
                 node,
@@ -354,6 +464,7 @@ public class UberEatsPayloadMapper {
                     .unitPrice(firstDecimal(line, "unitSellingPrice", "unitPrice", "price", "salePrice"))
                     .options(detail)
                     .detail(detail)
+                    .packageItemIds(activePackageItemIds(line))
                     .build());
         }
         return items;

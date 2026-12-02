@@ -346,4 +346,32 @@ class UberEatsPayloadMapperTest {
         List<Map<String, Object>> extras = (List<Map<String, Object>>) body.get("extraIngredients");
         assertThat(extras.getFirst().get("name")).isEqualTo("Mantar");
     }
+    @Test
+    void uberOrder_whenTransitionFields_thenReadPinPhoneAndUberId() throws Exception {
+        JsonNode order = objectMapper.readTree("""
+                {
+                  "orderNumber": "1199521762",
+                  "orderCode": "4D5AC",
+                  "uberPackageId": "3f2b8c1e-9a4d-4e7b-8c21-5d6f0a9b1c2e",
+                  "callCenterPhone": "0212 555 66 77",
+                  "address": { "phone": "0212 555 66 77", "pinCode": "12345678" }
+                }
+                """);
+
+        assertThat(mapper.customerPinCode(order)).isEqualTo("12345678");
+        assertThat(mapper.callCenterPhone(order)).isEqualTo("0212 555 66 77");
+        assertThat(mapper.uberPackageId(order)).isEqualTo("3f2b8c1e-9a4d-4e7b-8c21-5d6f0a9b1c2e");
+        assertThat(mapper.orderNumber(order)).isEqualTo("4D5AC");
+    }
+
+    @Test
+    void tgoOrder_whenNoTransitionFields_thenNull() throws Exception {
+        JsonNode order = objectMapper.readTree("""
+                { "orderNumber": "1199521762", "address": { "phone": "0850 000 00 00" } }
+                """);
+
+        assertThat(mapper.customerPinCode(order)).isNull();
+        assertThat(mapper.callCenterPhone(order)).isNull();
+        assertThat(mapper.uberPackageId(order)).isNull();
+    }
 }
